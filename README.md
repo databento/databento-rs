@@ -1,19 +1,28 @@
 # databento-rs
 
-[![build](https://github.com/databento/databento-rs/actions/workflows/build.yaml/badge.svg)](https://github.com/databento/dbn/actions/workflows/build.yaml)
+[![build](https://github.com/databento/databento-rs/actions/workflows/build.yaml/badge.svg)](https://github.com/databento/databento-rs/actions/workflows/build.yaml)
 [![Documentation](https://img.shields.io/docsrs/databento)](https://docs.rs/databento/latest/databento/)
 [![license](https://img.shields.io/github/license/databento/databento-rs?color=blue)](./LICENSE)
 [![Current Crates.io Version](https://img.shields.io/crates/v/databento.svg)](https://crates.io/crates/databento)
 [![Slack](https://img.shields.io/badge/join_Slack-community-darkblue.svg?logo=slack)](https://to.dbn.to/slack)
 
 The official Rust client library for [Databento](https://databento.com).
-The clients support fast and safe streaming of both real-time and historical market data
-through similar interfaces.
-The library is built on top of the tokio asynchronous runtime and
-[Databento's efficient binary encoding](https://databento.com/docs/standards-and-conventions/databento-binary-encoding).
+Key features include:
+
+- Fast, lightweight access to live and historical data from [many venues](https://databento.com/venues)
+- [Multiple schemas](https://databento.com/docs/schemas) such as MBO, MBP, top of book, OHLCV, last sale, and more
+- [Fully normalized](https://databento.com/docs/conventions/normalization?lang=rust) message schemas, identical for live and historical data across asset classes
+- Mappings between symbology systems, including [smart symbology](https://databento.com/docs/conventions/symbology?lang=rust) for futures rollovers
+- [Point-in-time](https://databento.com/docs/schemas/instrument-definitions) instrument definitions, free of look-ahead bias and retroactive adjustments
+- [PTP timestamps](https://databento.com/docs/conventions/common-fields-enums-types#timestamps) synchronized across venues with sub-microsecond accuracy
+- Efficient storage and streaming with [Databento Binary Encoding (DBN)](https://databento.com/docs/conventions/databento-binary-encoding)
+- [Batch download](https://databento.com/docs/api-historical/batch?lang=rust) of flat files
+- CSV and JSON conversion with the re-exported [`dbn` encoders](https://docs.rs/dbn/latest/dbn/encode/index.html)
+
+The library is built on top of the tokio asynchronous runtime.
 
 You can find getting started tutorials, full API method documentation, examples with output on the
-[Databento docs site](https://databento.com/docs/?historical=rust&live=rust).
+[Databento docs site](https://databento.com/docs/?lang=rust).
 
 ## Installation
 
@@ -76,7 +85,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-To run this program, set the `DATABENTO_API_KEY` environment variable with an API key and run `cargo bin --example historical`.
+To run this program, set the `DATABENTO_API_KEY` environment variable with an API key and run `cargo run --example historical`.
 
 ### Live
 

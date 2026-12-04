@@ -72,7 +72,7 @@ pub struct ResolveParams {
     /// [`InstrumentId`](dbn::enums::SType::InstrumentId).
     ///
     /// Must be a valid symbology combination with [`stype_in`](Self::stype_in).
-    /// See [symbology combinations](https://databento.com/docs/standards-and-conventions/symbology#supported-symbology-combinations).
+    /// See [symbology combinations](https://databento.com/docs/conventions/symbology#supported-symbology-combinations).
     #[builder(default = SType::InstrumentId)]
     pub stype_out: SType,
     /// The UTC date range with an inclusive start and an exclusive end.
