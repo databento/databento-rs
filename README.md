@@ -17,6 +17,7 @@ Key features include:
 - [PTP timestamps](https://databento.com/docs/conventions/common-fields-enums-types#timestamps) synchronized across venues with sub-microsecond accuracy
 - Efficient storage and streaming with [Databento Binary Encoding (DBN)](https://databento.com/docs/conventions/databento-binary-encoding)
 - [Batch download](https://databento.com/docs/api-historical/batch?lang=rust) of flat files
+- [Reference data](https://databento.com/docs/api-reference-data?lang=rust) including corporate actions, adjustment factors, and security master
 - CSV and JSON conversion with the re-exported [`dbn` encoders](https://docs.rs/dbn/latest/dbn/encode/index.html)
 
 The library is built on top of the tokio asynchronous runtime.
@@ -33,7 +34,7 @@ cargo add databento
 
 ### Feature flags
 
-- `historical`: enables the historical client for data older than 24 hours
+- `historical`: enables the historical client for data older than 24 hours and the reference client
 - `live`: enables the live client for real-time and intraday historical data
 - `chrono`: enables passing `chrono` types as datetime parameters
 
@@ -135,6 +136,44 @@ async fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 To run this program, set the `DATABENTO_API_KEY` environment variable with an API key and run `cargo run --example live`
+
+### Reference
+
+Corporate actions, adjustment factors, and security master data are provided through the Reference client.
+Here is a simple program that fetches the dividends Apple paid in 2024:
+
+```rust no_run
+use std::error::Error;
+
+use databento::{
+    reference::{corporate::GetRangeParams, Country, Event},
+    ReferenceClient,
+};
+use time::macros::date;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut client = ReferenceClient::builder().key_from_env()?.build()?;
+    let actions = client
+        .corporate_actions()
+        .get_range(
+            &GetRangeParams::builder()
+                .symbols("AAPL")
+                .start(date!(2024 - 01 - 01))
+                .end(date!(2025 - 01 - 01))
+                .events([Event::Div])
+                .countries([Country::Us])
+                .build(),
+        )
+        .await?;
+    for action in actions {
+        println!("{action:?}");
+    }
+    Ok(())
+}
+```
+
+To run this program, set the `DATABENTO_API_KEY` environment variable with an API key and run `cargo run --example reference`.
 
 ## License
 
