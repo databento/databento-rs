@@ -1221,7 +1221,7 @@ This release is fully compatible with both DBN v1 and v2, and so should be seaml
 
 ## 0.4.2 - 2023-10-23
 
-#### Enhancemets
+#### Enhancements
 - Upgraded `dbn` to 0.13.0 for improvements to symbology helpers
 - Upgraded `tokio` to 1.33
 - Upgraded `typed-builder` to 0.17
