@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+- Fixed batch file download resume re-hashing the partial file into a checksum
+  digest that already contained its bytes, which made checksum verification fail
+  after any retried download even when the file was intact
+
 ## 0.65.0 - 2026-11-17
 
 ### Enhancements
