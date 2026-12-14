@@ -136,7 +136,7 @@ where
         let start_nanos = sub.start.as_ref().map(|start| start.unix_timestamp_nanos());
 
         let symbol_chunks = sub.symbols.to_chunked_api_string();
-        let last_chunk_idx = symbol_chunks.len() - 1;
+        let last_chunk_idx = last_chunk_idx(&symbol_chunks)?;
         for (i, sym_str) in symbol_chunks.into_iter().enumerate() {
             let sub_req = SubRequest::new(
                 *schema,
@@ -166,7 +166,7 @@ where
     /// it, sending an error, and closing the connection.
     pub async fn unsubscribe(&mut self, unsub: &Unsubscription) -> crate::Result<()> {
         let symbol_chunks = unsub.symbols.to_chunked_api_string();
-        let last_chunk_idx = symbol_chunks.len() - 1;
+        let last_chunk_idx = last_chunk_idx(&symbol_chunks)?;
         for (i, sym_str) in symbol_chunks.into_iter().enumerate() {
             let unsub_req =
                 UnsubRequest::new(unsub.schema, unsub.stype_in, &sym_str, i == last_chunk_idx);
@@ -265,6 +265,13 @@ impl Default for SessionOptions<'_> {
 /// Parses a pipe-delimited string of key=value pairs into an iterator.
 fn parse_kv_pairs(s: &str) -> impl Iterator<Item = (&str, &str)> {
     s.split('|').filter_map(|kvp| kvp.split_once('='))
+}
+
+fn last_chunk_idx(symbol_chunks: &[String]) -> crate::Result<usize> {
+    symbol_chunks
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| Error::bad_arg("symbols", "must contain at least one symbol"))
 }
 
 /// A raw API message to be sent to the live gateway.
@@ -458,5 +465,56 @@ pub struct StartRequest;
 impl RawApiMsg for StartRequest {
     fn as_str(&self) -> &str {
         "start_session\n"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dbn::Schema;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_rejects_empty_symbols() {
+        let mut sent = Vec::new();
+        let mut protocol = Protocol::new(&mut sent);
+        let sub = Subscription::builder()
+            .symbols(Vec::<String>::new())
+            .schema(Schema::Trades)
+            .build();
+        let err = protocol.subscribe(&sub).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BadArgument {
+                    param_name: "symbols",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_rejects_empty_symbols() {
+        let mut sent = Vec::new();
+        let mut protocol = Protocol::new(&mut sent);
+        let unsub = Unsubscription::builder()
+            .symbols(Vec::<u32>::new())
+            .schema(Schema::Trades)
+            .build();
+        let err = protocol.unsubscribe(&unsub).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BadArgument {
+                    param_name: "symbols",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(sent.is_empty());
     }
 }

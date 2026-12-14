@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.66.0 - TBD
+
+### Bug fixes
+- Fixed `LiveClient::subscribe()` and `LiveClient::unsubscribe()` with an empty symbol
+  list: they now return an error instead of panicking in debug builds and sending
+  nothing in release builds (credit: @Tyagiquamar)
+
 ## 0.65.0 - 2026-11-17
 
 ### Enhancements
