@@ -311,6 +311,7 @@ impl BatchClient<'_> {
                     "Found existing file, resuming download"
                 );
                 if let Some(hasher) = hasher {
+                    *hasher = Sha256::new();
                     let mut buf = vec![0; 1 << 23];
                     let mut file = File::open(path).await?;
                     loop {
@@ -975,6 +976,27 @@ mod tests {
         assert_eq!(job_desc.state, JobState::Done);
         assert_eq!(job_desc.progress, Some(100));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_if_exists_resume_hashes_partial_once() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("test.dbn.zst");
+        let partial = b"partial-download-payload";
+        tokio::fs::write(&path, partial).await.unwrap();
+
+        let mut hasher = Some(Sha256::new());
+        hasher.as_mut().unwrap().update(partial);
+
+        let header = BatchClient::check_if_exists(&path, (partial.len() * 2) as u64, &mut hasher)
+            .await
+            .unwrap();
+        assert!(matches!(header, Header::Range(Some(("Range", _)))));
+
+        let mut expected = Sha256::new();
+        expected.update(partial);
+        let digest = hasher.unwrap().finalize().encode_hex::<String>();
+        assert_eq!(digest, expected.finalize().encode_hex::<String>());
     }
 
     #[test]
