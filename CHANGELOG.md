@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.66.0 - TBD
+## 0.65.1 - 2026-12-15
 
 ### Bug fixes
 - Fixed `LiveClient::subscribe()` and `LiveClient::unsubscribe()` with an empty symbol
