@@ -126,15 +126,13 @@ impl Client {
         self.request(reqwest::Method::GET, slug)
     }
 
-    pub(crate) fn get_with_path(&mut self, path: &str) -> crate::Result<RequestBuilder> {
-        Ok(self
-            .client
-            .get(
-                self.base_url
-                    .join(path)
-                    .map_err(|e| Error::Internal(format!("created invalid URL: {e:?}")))?,
-            )
-            .basic_auth(self.key(), Option::<&str>::None))
+    pub(crate) fn get_with_url(&mut self, url: &Url) -> RequestBuilder {
+        let mut gateway_url = self.base_url.clone();
+        gateway_url.set_path(url.path());
+        gateway_url.set_query(url.query());
+        self.client
+            .get(gateway_url)
+            .basic_auth(self.key(), Option::<&str>::None)
     }
 
     pub(crate) fn post(&mut self, slug: &str) -> crate::Result<RequestBuilder> {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.65.2 - Upcoming
+
+### Bug fixes
+- Fixed `batch().download()` dropping the query string from the download URLs returned
+  by `batch().list_files()`
+
 ## 0.65.1 - 2026-12-15
 
 ### Bug fixes

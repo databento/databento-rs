@@ -243,7 +243,7 @@ impl BatchClient<'_> {
         async move {
             let mut retries = 0;
             'retry: loop {
-                let mut req = self.inner.get_with_path(url.path())?;
+                let mut req = self.inner.get_with_url(&url);
                 match Self::check_if_exists(path, exp_size, &mut hasher).await? {
                     Header::Skip => {
                         return Ok(());
@@ -975,6 +975,59 @@ mod tests {
         assert_eq!(job_desc.dataset, "XNAS.ITCH");
         assert_eq!(job_desc.state, JobState::Done);
         assert_eq!(job_desc.progress, Some(100));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_download_keeps_url_query() -> crate::Result<()> {
+        const JOB_ID: &str = "XNAS-20240711-Q5D8WRF377";
+        const FILENAME: &str = "metadata.json";
+        const DATA: &[u8] = br#"{"version":1}"#;
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(basic_auth(API_KEY, ""))
+            .and(path(format!("/v{API_VERSION}/batch.list_files")))
+            .and(query_param("job_id", JOB_ID))
+            .respond_with(
+                ResponseTemplate::new(StatusCode::OK.as_u16()).set_body_json(json!([{
+                    "filename": FILENAME,
+                    "size": DATA.len(),
+                    "hash": format!("sha256:{}", Sha256::digest(DATA).encode_hex::<String>()),
+                    "urls": {
+                        "https": format!(
+                            "https://hist.databento.com/v{API_VERSION}/batch.download?job_id={JOB_ID}&filename={FILENAME}"
+                        ),
+                    },
+                }])),
+            )
+            .mount(&mock_server)
+            .await;
+        // Only matches when the query from the URL is sent
+        Mock::given(method("GET"))
+            .and(basic_auth(API_KEY, ""))
+            .and(path(format!("/v{API_VERSION}/batch.download")))
+            .and(query_param("job_id", JOB_ID))
+            .and(query_param("filename", FILENAME))
+            .respond_with(ResponseTemplate::new(StatusCode::OK.as_u16()).set_body_bytes(DATA))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let mut target = client(&mock_server);
+        let paths = target
+            .batch()
+            .download(
+                &DownloadParams::builder()
+                    .output_dir(temp_dir.path())
+                    .job_id(JOB_ID)
+                    .filename_to_download(FILENAME)
+                    .build(),
+            )
+            .await?;
+        assert_eq!(paths, vec![temp_dir.path().join(JOB_ID).join(FILENAME)]);
+        assert_eq!(tokio::fs::read(&paths[0]).await?, DATA);
+
         Ok(())
     }
 
