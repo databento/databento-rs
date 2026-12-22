@@ -5,6 +5,11 @@
 ### Bug fixes
 - Fixed `batch().download()` dropping the query string from the download URLs returned
   by `batch().list_files()`
+- Fixed `batch().download()` skipping checksum verification of a previously
+  downloaded file with the expected size
+- Fixed resuming a partially downloaded batch file when the response to the range
+  request is not `206 Partial Content`. The file is now restarted from the first
+  byte instead of the full response being appended to the partial file
 
 ## 0.65.1 - 2026-12-15
 
