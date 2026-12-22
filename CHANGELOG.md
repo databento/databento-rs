@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.66.0 - 2026-12-22
+
+### Enhancements
+- Upgraded DBN version to 0.79.0:
+  - Added `leg_count()`, `leg_index()`, and `group()` to `InstrumentDefRec`
+  - Added the `RecordHeaderMut` trait for setting record header fields for any DBN
+    version, and `RType` and `InstrumentId` associated types to `RecordHeaderKind`
+  - Improved the performance of decoding DBN records, including in `LiveClient`
+  - Added off-exchange publishers for HKEX
+
+### Breaking changes
+- From DBN:
+  - Changed `TsSymbolMap` and `PitSymbolMap` to use `u64` instrument IDs. This includes
+    the map returned by `Resolution::symbol_map()`. Index a map with the record, as in
+    `symbol_map[&rec]`, instead of with `rec.hd.instrument_id`
+  - Changed `StatRec::raw_ts_ref()` to return an `Option`
+  - Removed `DynFieldAccess`, `InstrumentDefOffsets`, `ImbalanceOffsets`, and
+    `SymbolMappingOffsets`
+  - Changed `encode_record()` and `encode_records()` of the DBN encoders to return an
+    error for a record whose header describes more bytes than the record holds
+  - Changed `RecordRef::from()` and `RecordRefMut::from()` to panic for a record whose
+    header describes more bytes than the record holds, and `RecordRefMut::from()` to
+    only accept types implementing `HasRType`
+
+### Bug fixes
+- Fixed `batch().download()` dropping the query string from the download URLs returned
+  by `batch().list_files()`
+- Fixed `batch().download()` skipping checksum verification of a previously
+  downloaded file with the expected size
+- Fixed resuming a partially downloaded batch file when the response to the range
+  request is not `206 Partial Content`. The file is now restarted from the first
+  byte instead of the full response being appended to the partial file
+- From DBN:
+  - Fixed `MetadataEncoder` silently truncating the metadata length or writing corrupt
+    metadata for metadata over `u32::MAX` bytes or an unsupported `symbol_cstr_len`.
+    It now returns an error before writing anything
+  - Fixed `AsRef<[u8]>` for record structs reading past the struct when its header
+    describes a longer record
+  - Fixed `RecordRefMut::from()` pointing at the wrapper instead of the record when
+    passed a `RecordRef`, `RecordRefMut`, `RecordEnum`, or other type that doesn't
+    begin with a record header
+  - Fixed formatting `Px` with a precision of 0, which printed the raw fixed-precision
+    value instead of the integer part of the price
+
 ## 0.65.1 - 2026-12-15
 
 ### Bug fixes

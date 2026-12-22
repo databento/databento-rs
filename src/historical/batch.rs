@@ -12,7 +12,7 @@ use std::{
 use dbn::{Compression, Encoding, SType, Schema};
 use futures::StreamExt;
 use hex::ToHex;
-use reqwest::RequestBuilder;
+use reqwest::{RequestBuilder, StatusCode};
 use serde::{de, Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -229,38 +229,35 @@ impl BatchClient<'_> {
         let Some((hash_algo, exp_hash_hex)) = hash.split_once(':') else {
             return Err(Error::internal("Unexpected hash string format {hash:?}"));
         };
-        let mut hasher = if hash_algo == "sha256" {
-            Some(Sha256::new())
-        } else {
-            warn!(
-                hash_algo,
-                "Skipping checksum with unsupported hash algorithm"
-            );
-            None
-        };
 
         let span = info_span!("BatchDownload", %url, path=%path.display());
         async move {
             let mut retries = 0;
             'retry: loop {
-                let mut req = self.inner.get_with_path(url.path())?;
-                match Self::check_if_exists(path, exp_size, &mut hasher).await? {
-                    Header::Skip => {
-                        return Ok(());
-                    }
-                    Header::Range(Some((key, val))) => {
-                        req = req.header(key, val);
-                    }
-                    Header::Range(None) => {}
+                let mut req = self.inner.get_with_url(&url);
+                let range = match Self::check_if_exists(path, exp_size).await? {
+                    Header::Skip => break,
+                    Header::Range(range) => range,
+                };
+                if let Some((key, val)) = &range {
+                    req = req.header(*key, val);
                 }
-                let resp = req.send().await?;
-                let mut stream = check_http_error(resp).await?.bytes_stream();
+                let resp = check_http_error(req.send().await?).await?;
+                let is_resume = range.is_some() && resp.status() == StatusCode::PARTIAL_CONTENT;
+                if range.is_some() && !is_resume {
+                    warn!(
+                        status = %resp.status(),
+                        "Restarting download, expected HTTP 206 for a range request"
+                    );
+                }
+                let mut stream = resp.bytes_stream();
                 info!("Downloading file");
                 let mut output = BufWriter::new(
                     tokio::fs::OpenOptions::new()
                         .create(true)
-                        .append(true)
                         .write(true)
+                        .append(is_resume)
+                        .truncate(!is_resume)
                         .open(path)
                         .await?,
                 );
@@ -280,25 +277,18 @@ impl BatchClient<'_> {
                         retries = 0;
                         info!("Resumed download");
                     }
-                    if let Some(hasher) = hasher.as_mut() {
-                        hasher.update(&chunk)
-                    }
                     tokio::io::copy(&mut chunk.as_ref(), &mut output).await?;
                 }
                 debug!("Completed download");
-                Self::verify_hash(hasher, exp_hash_hex).await;
-                return Ok(());
+                break;
             }
+            Self::verify_hash(path, hash_algo, exp_hash_hex).await
         }
         .instrument(span)
         .await
     }
 
-    async fn check_if_exists(
-        path: &Path,
-        exp_size: u64,
-        hasher: &mut Option<Sha256>,
-    ) -> crate::Result<Header> {
+    async fn check_if_exists(path: &Path, exp_size: u64) -> crate::Result<Header> {
         let Ok(metadata) = tokio::fs::metadata(path).await else {
             return Ok(Header::Range(None));
         };
@@ -310,18 +300,6 @@ impl BatchClient<'_> {
                     total_bytes = exp_size,
                     "Found existing file, resuming download"
                 );
-                if let Some(hasher) = hasher {
-                    *hasher = Sha256::new();
-                    let mut buf = vec![0; 1 << 23];
-                    let mut file = File::open(path).await?;
-                    loop {
-                        let read_size = file.read(&mut buf).await?;
-                        if read_size == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..read_size]);
-                    }
-                }
             }
             Ordering::Equal => {
                 debug!("Skipping download as file already exists and matches expected size");
@@ -340,10 +318,24 @@ impl BatchClient<'_> {
         ))))
     }
 
-    async fn verify_hash(hasher: Option<Sha256>, exp_hash_hex: &str) {
-        let Some(hasher) = hasher else {
-            return;
-        };
+    async fn verify_hash(path: &Path, hash_algo: &str, exp_hash_hex: &str) -> crate::Result<()> {
+        if hash_algo != "sha256" {
+            warn!(
+                hash_algo,
+                "Skipping checksum with unsupported hash algorithm"
+            );
+            return Ok(());
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0; 1 << 23];
+        let mut file = File::open(path).await?;
+        loop {
+            let read_size = file.read(&mut buf).await?;
+            if read_size == 0 {
+                break;
+            }
+            hasher.update(&buf[..read_size]);
+        }
         let hash_hex = hasher.finalize().encode_hex::<String>();
         if hash_hex != exp_hash_hex {
             warn!(
@@ -353,6 +345,7 @@ impl BatchClient<'_> {
         } else {
             debug!("Successfully verified checksum");
         }
+        Ok(())
     }
 
     const PATH_PREFIX: &'static str = "batch";
@@ -754,10 +747,11 @@ enum Header {
 mod tests {
     use dbn::Dataset;
     use reqwest::StatusCode;
+    use rstest::rstest;
     use serde_json::json;
     use time::macros::datetime;
     use wiremock::{
-        matchers::{basic_auth, method, path, query_param, query_param_is_missing},
+        matchers::{basic_auth, header, method, path, query_param, query_param_is_missing},
         Mock, MockServer, ResponseTemplate,
     };
 
@@ -979,24 +973,203 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_if_exists_resume_hashes_partial_once() {
+    async fn test_download_keeps_url_query() -> crate::Result<()> {
+        const JOB_ID: &str = "XNAS-20240711-Q5D8WRF377";
+        const FILENAME: &str = "metadata.json";
+        const DATA: &[u8] = br#"{"version":1}"#;
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(basic_auth(API_KEY, ""))
+            .and(path(format!("/v{API_VERSION}/batch.list_files")))
+            .and(query_param("job_id", JOB_ID))
+            .respond_with(
+                ResponseTemplate::new(StatusCode::OK.as_u16()).set_body_json(json!([{
+                    "filename": FILENAME,
+                    "size": DATA.len(),
+                    "hash": format!("sha256:{}", Sha256::digest(DATA).encode_hex::<String>()),
+                    "urls": {
+                        "https": format!(
+                            "https://hist.databento.com/v{API_VERSION}/batch.download?job_id={JOB_ID}&filename={FILENAME}"
+                        ),
+                    },
+                }])),
+            )
+            .mount(&mock_server)
+            .await;
+        // Only matches when the query from the URL is sent
+        Mock::given(method("GET"))
+            .and(basic_auth(API_KEY, ""))
+            .and(path(format!("/v{API_VERSION}/batch.download")))
+            .and(query_param("job_id", JOB_ID))
+            .and(query_param("filename", FILENAME))
+            .respond_with(ResponseTemplate::new(StatusCode::OK.as_u16()).set_body_bytes(DATA))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let path = temp_dir.path().join("test.dbn.zst");
-        let partial = b"partial-download-payload";
-        tokio::fs::write(&path, partial).await.unwrap();
+        let mut target = client(&mock_server);
+        let paths = target
+            .batch()
+            .download(
+                &DownloadParams::builder()
+                    .output_dir(temp_dir.path())
+                    .job_id(JOB_ID)
+                    .filename_to_download(FILENAME)
+                    .build(),
+            )
+            .await?;
+        assert_eq!(paths, vec![temp_dir.path().join(JOB_ID).join(FILENAME)]);
+        assert_eq!(tokio::fs::read(&paths[0]).await?, DATA);
 
-        let mut hasher = Some(Sha256::new());
-        hasher.as_mut().unwrap().update(partial);
+        Ok(())
+    }
 
-        let header = BatchClient::check_if_exists(&path, (partial.len() * 2) as u64, &mut hasher)
-            .await
-            .unwrap();
-        assert!(matches!(header, Header::Range(Some(("Range", _)))));
+    const DOWNLOAD_JOB_ID: &str = "GLBX-20220610-5DEFXVTMSM";
+    const DOWNLOAD_FILENAME: &str = "glbx-mdp3-20220610.mbo.csv.zst";
+    const DOWNLOAD_DATA: &[u8] = b"unittest";
 
-        let mut expected = Sha256::new();
-        expected.update(partial);
-        let digest = hasher.unwrap().finalize().encode_hex::<String>();
-        assert_eq!(digest, expected.finalize().encode_hex::<String>());
+    async fn mock_list_files(mock_server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v{API_VERSION}/batch.list_files")))
+            .and(query_param("job_id", DOWNLOAD_JOB_ID))
+            .respond_with(
+                ResponseTemplate::new(StatusCode::OK.as_u16()).set_body_json(json!([{
+                    "filename": DOWNLOAD_FILENAME,
+                    "size": DOWNLOAD_DATA.len(),
+                    "hash": format!(
+                        "sha256:{}",
+                        Sha256::digest(DOWNLOAD_DATA).encode_hex::<String>()
+                    ),
+                    "urls": {
+                        "https": format!(
+                            "{}/v{API_VERSION}/batch.download/{DOWNLOAD_FILENAME}",
+                            mock_server.uri()
+                        ),
+                    },
+                }])),
+            )
+            .mount(mock_server)
+            .await;
+    }
+
+    async fn download(mock_server: &MockServer, output_dir: &Path) -> crate::Result<()> {
+        client(mock_server)
+            .batch()
+            .download(
+                &DownloadParams::builder()
+                    .output_dir(output_dir)
+                    .job_id(DOWNLOAD_JOB_ID)
+                    .filename_to_download(DOWNLOAD_FILENAME)
+                    .build(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogCapture {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[rstest]
+    #[case::range_honored(StatusCode::PARTIAL_CONTENT, &DOWNLOAD_DATA[4..])]
+    #[case::range_ignored(StatusCode::OK, DOWNLOAD_DATA)]
+    #[tokio::test]
+    async fn test_download_resume(
+        #[case] status: StatusCode,
+        #[case] body: &'static [u8],
+    ) -> crate::Result<()> {
+        let mock_server = MockServer::start().await;
+        mock_list_files(&mock_server).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v{API_VERSION}/batch.download/{DOWNLOAD_FILENAME}"
+            )))
+            .and(header("Range", "bytes=4-"))
+            .respond_with(ResponseTemplate::new(status.as_u16()).set_body_bytes(body))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir
+            .path()
+            .join(DOWNLOAD_JOB_ID)
+            .join(DOWNLOAD_FILENAME);
+        tokio::fs::create_dir_all(file_path.parent().unwrap()).await?;
+        tokio::fs::write(&file_path, &DOWNLOAD_DATA[..4]).await?;
+        let logs = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+
+        download(&mock_server, temp_dir.path()).await?;
+
+        assert_eq!(tokio::fs::read(&file_path).await?, DOWNLOAD_DATA);
+        assert!(!logs.contents().contains("failed checksum verification"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_download_existing_file_failed_checksum_warns() -> crate::Result<()> {
+        const CORRUPT_DATA: &[u8] = b"unitTEST";
+        let mock_server = MockServer::start().await;
+        mock_list_files(&mock_server).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v{API_VERSION}/batch.download/{DOWNLOAD_FILENAME}"
+            )))
+            .respond_with(ResponseTemplate::new(StatusCode::OK.as_u16()))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let file_path = temp_dir
+            .path()
+            .join(DOWNLOAD_JOB_ID)
+            .join(DOWNLOAD_FILENAME);
+        tokio::fs::create_dir_all(file_path.parent().unwrap()).await?;
+        tokio::fs::write(&file_path, CORRUPT_DATA).await?;
+
+        for _ in 0..2 {
+            let logs = LogCapture::default();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            download(&mock_server, temp_dir.path()).await?;
+            assert!(logs.contents().contains("failed checksum verification"));
+        }
+        assert_eq!(tokio::fs::read(&file_path).await?, CORRUPT_DATA);
+        Ok(())
     }
 
     #[test]
