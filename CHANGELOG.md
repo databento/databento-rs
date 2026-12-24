@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.67.0 - TBD
+
+### Bug fixes
+- Fixed `LiveClient::start()` waiting forever when the gateway never sends the session
+  metadata. It now returns `Error::HeartbeatTimeout` after the same interval as
+  `next_record()`
+- Fixed `TimeoutConf` dropping the fractional part of its durations, which made a
+  sub-second `connect` or `auth` timeout expire immediately
+
 ## 0.66.0 - 2026-12-22
 
 ### Enhancements

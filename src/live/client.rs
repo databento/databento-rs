@@ -321,7 +321,9 @@ impl Client {
     /// # Errors
     /// This function returns an error if it's unable to communicate with the gateway or
     /// there was an error decoding the DBN metadata. It will also return an error if
-    /// the session has already been started.
+    /// the session has already been started, or [`Error::HeartbeatTimeout`](crate::Error::HeartbeatTimeout)
+    /// if the gateway doesn't send the metadata within the heartbeat interval plus 5
+    /// seconds.
     ///
     /// # Cancel safety
     /// This method is not cancellation safe. If this method is used in a
@@ -338,7 +340,20 @@ impl Client {
         };
         info!("Starting session");
         self.protocol.start_session().await?;
-        Ok(async_decode_metadata_with_fsm(&mut self.reader, &mut self.fsm).await?)
+        let timeout = self.heartbeat_timeout();
+        tokio::time::timeout(
+            timeout,
+            async_decode_metadata_with_fsm(&mut self.reader, &mut self.fsm),
+        )
+        .await
+        .map_err(|_elapsed| {
+            self.is_closed = true;
+            crate::Error::HeartbeatTimeout(
+                // timeout should be well within range
+                time::Duration::try_from(timeout).unwrap(),
+            )
+        })?
+        .map_err(crate::Error::from)
     }
 
     /// Fetches the next record. This method should only be called after the session has
@@ -672,7 +687,7 @@ impl fmt::Debug for Client {
 }
 
 fn to_std_duration(d: Duration) -> StdDuration {
-    StdDuration::from_secs(d.whole_seconds().unsigned_abs())
+    d.unsigned_abs()
 }
 
 async fn apply_connect_timeout(
@@ -1641,6 +1656,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_heartbeat_timeout_start() {
+        let (fixture, mut client) =
+            setup(Dataset::GlbxMdp3, false, Some(Duration::seconds(1))).await;
+        // The gateway never answers `start_session` with metadata
+        let err = tokio::time::timeout(StdDuration::from_secs(60), client.start())
+            .await
+            .expect("start() should time out on its own")
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::HeartbeatTimeout(_)),
+            "Expected HeartbeatTimeout, got: {err}"
+        );
+        assert!(client.is_closed());
+        fixture.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_heartbeat_timeout_fill_buf() {
         let (mut fixture, mut client) =
             setup(Dataset::GlbxMdp3, false, Some(Duration::seconds(1))).await;
@@ -1740,6 +1772,50 @@ mod tests {
             "Expected AuthTimeout, got {result:?}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn test_to_std_duration_keeps_subsecond_part() {
+        assert_eq!(
+            to_std_duration(Duration::milliseconds(500)),
+            StdDuration::from_millis(500)
+        );
+        assert_eq!(
+            to_std_duration(Duration::milliseconds(1500)),
+            StdDuration::from_millis(1500)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_subsecond_auth_timeout() {
+        // The gateway answers after 100ms, well within the 500ms auth timeout
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _addr) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            stream.write_all(b"lsg-test\ncram=abc\n").await.unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            stream.write_all(b"success=1|session_id=5\n").await.unwrap();
+            tokio::time::sleep(StdDuration::from_secs(5)).await;
+        });
+        let result = Client::builder()
+            .addr(addr)
+            .await
+            .unwrap()
+            .key(TEST_KEY.to_owned())
+            .unwrap()
+            .dataset("GLBX.MDP3")
+            .timeout_conf(TimeoutConf {
+                connect: Some(Duration::seconds(1)),
+                auth: Some(Duration::milliseconds(500)),
+            })
+            .build()
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "Expected success, got {result:?}");
     }
 
     #[test]
