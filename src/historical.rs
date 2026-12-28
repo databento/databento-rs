@@ -128,7 +128,11 @@ impl From<RangeInclusive<time::OffsetDateTime>> for DateTimeRange {
 
 impl From<(time::Date, time::Duration)> for DateTimeRange {
     fn from(value: (time::Date, time::Duration)) -> Self {
-        Self::from(DateRange::from(value))
+        let start = value.0.with_time(Time::MIDNIGHT).assume_utc();
+        Self {
+            start,
+            end: start + value.1,
+        }
     }
 }
 
@@ -655,6 +659,24 @@ mod tests {
                 end: date!(2024 - 02 - 16)
             }
         )
+    }
+
+    #[test]
+    fn date_time_range_from_date_and_duration() {
+        assert_eq!(
+            DateTimeRange::from((date!(2024 - 01 - 02), time::Duration::hours(36))),
+            DateTimeRange::from((
+                datetime!(2024 - 01 - 02 00:00 UTC),
+                datetime!(2024 - 01 - 03 12:00 UTC)
+            ))
+        );
+        assert_eq!(
+            DateTimeRange::from((date!(2024 - 01 - 02), time::Duration::hours(6))),
+            DateTimeRange::from((
+                datetime!(2024 - 01 - 02 00:00 UTC),
+                datetime!(2024 - 01 - 02 06:00 UTC)
+            ))
+        );
     }
 
     #[test]
