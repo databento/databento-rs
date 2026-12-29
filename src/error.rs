@@ -53,6 +53,10 @@ pub enum Error {
     #[cfg(feature = "live")]
     #[error("auth timeout: authentication did not complete within {0:?}")]
     AuthTimeout(time::Duration),
+    /// The gateway didn't send the session metadata in time.
+    #[cfg(feature = "live")]
+    #[error("metadata timeout: no session metadata received within {0:?}")]
+    MetadataTimeout(time::Duration),
 }
 /// An alias for a `Result` with [`databento::Error`](crate::Error) as the error type.
 pub type Result<T> = std::result::Result<T, Error>;

@@ -14,13 +14,16 @@ use crate::{ApiKey, DateTimeLike, Symbols};
 
 pub use client::Client;
 
-/// Timeouts for the Live client's connection and authentication phases.
+/// Timeouts for the Live client's connection, authentication, and session start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutConf {
     /// The timeout for the TCP connection to the gateway. Defaults to 10 seconds.
     pub connect: Option<Duration>,
     /// The timeout for CRAM authentication with the gateway. Defaults to 30 seconds.
     pub auth: Option<Duration>,
+    /// The timeout for receiving the session metadata after
+    /// [`Client::start()`]. Defaults to 30 seconds.
+    pub metadata: Option<Duration>,
 }
 
 impl Default for TimeoutConf {
@@ -28,6 +31,7 @@ impl Default for TimeoutConf {
         Self {
             connect: Some(Duration::seconds(10)),
             auth: Some(Duration::seconds(30)),
+            metadata: Some(Duration::seconds(30)),
         }
     }
 }

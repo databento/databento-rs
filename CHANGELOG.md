@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.67.0 - Upcoming
+
+### Enhancements
+- Added `metadata` to `TimeoutConf`: it sets how long `LiveClient::start()` waits for the
+  session metadata
+
+### Bug fixes
+- Fixed the `LiveClient` heartbeat timeout never firing when `next_record()` or
+  `fill_buf()` is used in `tokio::select!` with a branch that completes more often
+  than the timeout
+- Fixed `LiveClient::reconnect()` reusing the IP address of the first connection
+
 ## 0.66.0 - 2026-12-22
 
 ### Enhancements

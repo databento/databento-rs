@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, net::SocketAddr, time::Duration as StdDuration};
+use std::{fmt, future::Future, net::SocketAddr, sync::Arc, time::Duration as StdDuration};
 
 use dbn::{
     decode::{
@@ -15,6 +15,7 @@ use time::{Duration, OffsetDateTime};
 use tokio::{
     io::{AsyncReadExt, BufReader, ReadHalf, WriteHalf},
     net::{TcpStream, ToSocketAddrs},
+    time::Instant,
 };
 use tracing::{debug, error, info, info_span, instrument, warn, Span};
 
@@ -40,6 +41,7 @@ pub struct Client {
     slow_reader_behavior: Option<SlowReaderBehavior>,
     timeout_conf: TimeoutConf,
     protocol: Protocol<WriteHalf<TcpStream>>,
+    addr: Option<Arc<Vec<SocketAddr>>>,
     peer_addr: SocketAddr,
     sub_counter: u32,
     subscriptions: Vec<Subscription>,
@@ -48,6 +50,7 @@ pub struct Client {
     fsm: DbnFsm,
     session_id: String,
     is_closed: bool,
+    last_read: Instant,
     span: Span,
 }
 
@@ -123,14 +126,12 @@ impl Client {
             timeout_conf,
         }: ClientBuilder<ApiKey, String>,
     ) -> crate::Result<Self> {
-        let connect_fut = async {
-            if let Some(addr) = addr {
-                TcpStream::connect(addr.as_slice()).await
-            } else {
-                TcpStream::connect(protocol::determine_gateway(&dataset)).await
-            }
-        };
-        let stream = apply_connect_timeout(connect_fut, timeout_conf.connect).await?;
+        let stream = connect(
+            addr.as_deref().map(Vec::as_slice),
+            &dataset,
+            timeout_conf.connect,
+        )
+        .await?;
         let peer_addr = stream.peer_addr()?;
         let (recver, sender) = tokio::io::split(stream);
         let mut recver = BufReader::new(recver);
@@ -161,6 +162,7 @@ impl Client {
             slow_reader_behavior,
             timeout_conf,
             protocol,
+            addr,
             peer_addr,
             reader,
             fsm: DbnFsm::builder()
@@ -171,6 +173,7 @@ impl Client {
                 .unwrap(),
             session_id,
             is_closed: false,
+            last_read: Instant::now(),
             span,
             sub_counter: 0,
             subscriptions: Vec::new(),
@@ -321,7 +324,9 @@ impl Client {
     /// # Errors
     /// This function returns an error if it's unable to communicate with the gateway or
     /// there was an error decoding the DBN metadata. It will also return an error if
-    /// the session has already been started.
+    /// the session has already been started, or
+    /// [`Error::MetadataTimeout`](crate::Error::MetadataTimeout) if the gateway doesn't
+    /// send the metadata within [`TimeoutConf::metadata`].
     ///
     /// # Cancel safety
     /// This method is not cancellation safe. If this method is used in a
@@ -338,7 +343,19 @@ impl Client {
         };
         info!("Starting session");
         self.protocol.start_session().await?;
-        Ok(async_decode_metadata_with_fsm(&mut self.reader, &mut self.fsm).await?)
+        let decode_fut = async_decode_metadata_with_fsm(&mut self.reader, &mut self.fsm);
+        let metadata = if let Some(t) = self.timeout_conf.metadata {
+            tokio::time::timeout(to_std_duration(t), decode_fut)
+                .await
+                .map_err(|_| {
+                    self.is_closed = true;
+                    crate::Error::MetadataTimeout(t)
+                })??
+        } else {
+            decode_fut.await?
+        };
+        self.last_read = Instant::now();
+        Ok(metadata)
     }
 
     /// Fetches the next record. This method should only be called after the session has
@@ -366,30 +383,10 @@ impl Client {
             });
         }
         while !self.fsm.has_buffered_record() {
-            let timeout = self.heartbeat_timeout();
             match self.fsm.process_batch() {
                 ProcessResult::ReadMore(_) => {
-                    match tokio::time::timeout(timeout, self.reader.read(self.fsm.space()))
-                        .await
-                        .map_err(|_elapsed| {
-                            self.is_closed = true;
-                            crate::Error::HeartbeatTimeout(
-                                // timeout should be well within range
-                                time::Duration::try_from(timeout).unwrap(),
-                            )
-                        })? {
-                        Ok(0) => {
-                            self.is_closed = true;
-                            return Ok(None);
-                        }
-                        Ok(nbytes) => {
-                            self.fsm.fill(nbytes);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                            self.is_closed = true;
-                            return Ok(None);
-                        }
-                        Err(err) => return Err(crate::Error::Io(err)),
+                    if self.read().await? == 0 {
+                        return Ok(None);
                     }
                 }
                 ProcessResult::Record(_) => break,
@@ -442,30 +439,34 @@ impl Client {
                 desc: "Can't call LiveClient::fill_buf before starting session".to_owned(),
             });
         };
+        self.read().await
+    }
+
+    async fn read(&mut self) -> crate::Result<usize> {
         let timeout = self.heartbeat_timeout();
-        let read_result = tokio::time::timeout(timeout, self.reader.read(self.fsm.space()))
-            .await
-            .map_err(|_elapsed| {
+        let deadline = self.last_read + timeout;
+        match tokio::time::timeout_at(deadline, self.reader.read(self.fsm.space())).await {
+            Err(_elapsed) => {
                 self.is_closed = true;
-                crate::Error::HeartbeatTimeout(
-                    // timeout should be well within range
+                // timeout should be well within range
+                Err(crate::Error::HeartbeatTimeout(
                     time::Duration::try_from(timeout).unwrap(),
-                )
-            })?;
-        match read_result {
-            Ok(nbytes) => {
-                if nbytes == 0 {
-                    self.is_closed = true;
-                } else {
-                    self.fsm.fill(nbytes);
-                }
-                Ok(nbytes)
+                ))
             }
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Ok(Ok(0)) => {
                 self.is_closed = true;
                 Ok(0)
             }
-            Err(err) => Err(crate::Error::Io(err)),
+            Ok(Ok(nbytes)) => {
+                self.fsm.fill(nbytes);
+                self.last_read = Instant::now();
+                Ok(nbytes)
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.is_closed = true;
+                Ok(0)
+            }
+            Ok(Err(err)) => Err(crate::Error::Io(err)),
         }
     }
 
@@ -547,8 +548,13 @@ impl Client {
                 "Failed to close connection before reconnect. Proceeding"
             );
         }
-        let connect_fut = TcpStream::connect(self.peer_addr);
-        let stream = apply_connect_timeout(connect_fut, self.timeout_conf.connect).await?;
+        let stream = connect(
+            self.addr.as_deref().map(Vec::as_slice),
+            &self.dataset,
+            self.timeout_conf.connect,
+        )
+        .await?;
+        self.peer_addr = stream.peer_addr()?;
         let (recver, sender) = tokio::io::split(stream);
         let mut recver = BufReader::new(recver);
         self.protocol = Protocol::new(sender);
@@ -675,10 +681,18 @@ fn to_std_duration(d: Duration) -> StdDuration {
     StdDuration::from_secs(d.whole_seconds().unsigned_abs())
 }
 
-async fn apply_connect_timeout(
-    connect_fut: impl Future<Output = std::io::Result<TcpStream>>,
+async fn connect(
+    addr: Option<&[SocketAddr]>,
+    dataset: &str,
     timeout: Option<Duration>,
 ) -> crate::Result<TcpStream> {
+    let connect_fut = async {
+        if let Some(addr) = addr {
+            TcpStream::connect(addr).await
+        } else {
+            TcpStream::connect(protocol::determine_gateway(dataset)).await
+        }
+    };
     if let Some(t) = timeout {
         Ok(tokio::time::timeout(to_std_duration(t), connect_fut)
             .await
@@ -1037,6 +1051,7 @@ mod tests {
             .timeout_conf(TimeoutConf {
                 connect: None,
                 auth: None,
+                metadata: None,
             });
         let target = if let Some(heartbeat_interval) = heartbeat_interval {
             builder.heartbeat_interval(heartbeat_interval)
@@ -1656,23 +1671,120 @@ mod tests {
         fixture.stop().await;
     }
 
+    #[rstest::rstest]
     #[tokio::test(start_paused = true)]
+    async fn test_heartbeat_timeout_in_select(#[values(false, true)] use_fill_buf: bool) {
+        let (mut fixture, mut client) =
+            setup(Dataset::GlbxMdp3, false, Some(Duration::seconds(1))).await;
+        fixture.start();
+        client.start().await.unwrap();
+
+        let start = Instant::now();
+        let mut timer = tokio::time::interval(StdDuration::from_secs(1));
+        let res = loop {
+            assert!(
+                start.elapsed() < StdDuration::from_secs(20),
+                "heartbeat timeout never fired"
+            );
+            let res = if use_fill_buf {
+                select! {
+                    res = client.fill_buf() => Some(res.map(drop)),
+                    _ = timer.tick() => None,
+                }
+            } else {
+                select! {
+                    res = client.next_record() => Some(res.map(drop)),
+                    _ = timer.tick() => None,
+                }
+            };
+            if let Some(res) = res {
+                break res;
+            }
+        };
+        let err = res.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::HeartbeatTimeout(_)),
+            "Expected HeartbeatTimeout, got: {err}"
+        );
+        assert!(client.is_closed());
+        fixture.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_metadata_timeout() {
+        let mut fixture = Fixture::new(Dataset::GlbxMdp3.to_string(), false).await;
+        fixture.authenticate(None);
+        let mut client = Client::builder()
+            .addr(fixture.addr())
+            .await
+            .unwrap()
+            .key(TEST_KEY.to_owned())
+            .unwrap()
+            .dataset(Dataset::GlbxMdp3.to_string())
+            .timeout_conf(TimeoutConf {
+                connect: None,
+                auth: None,
+                metadata: Some(Duration::seconds(1)),
+            })
+            .build()
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(StdDuration::from_secs(60), client.start())
+            .await
+            .expect("start() never timed out")
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::MetadataTimeout(_)),
+            "Expected MetadataTimeout, got: {err}"
+        );
+        assert!(client.is_closed());
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_tries_each_address() {
+        let mut first = Fixture::new(Dataset::GlbxMdp3.to_string(), false).await;
+        let mut second = Fixture::new(Dataset::GlbxMdp3.to_string(), false).await;
+        let addrs: Vec<SocketAddr> = [first.addr(), second.addr()]
+            .iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        first.authenticate(None);
+        let mut client = Client::builder()
+            .addr(addrs.as_slice())
+            .await
+            .unwrap()
+            .key(TEST_KEY.to_owned())
+            .unwrap()
+            .dataset(Dataset::GlbxMdp3.to_string())
+            .build()
+            .await
+            .unwrap();
+
+        first.stop().await;
+        second.authenticate(None);
+        client.reconnect().await.unwrap();
+        assert!(!client.is_closed());
+        second.stop().await;
+    }
+
+    #[tokio::test]
     async fn test_reconnect_resets_heartbeat_timer() {
         let (mut fixture, mut client) =
             setup(Dataset::GlbxMdp3, false, Some(Duration::seconds(1))).await;
         fixture.start();
         client.start().await.unwrap();
 
-        // Resume real time so the TCP EOF is delivered before the heartbeat timeout
-        tokio::time::resume();
         fixture.disconnect();
         // Read until closed. Should get None (disconnect), not heartbeat timeout
         let rec = client.next_record().await.unwrap();
         assert!(rec.is_none());
         assert!(client.is_closed());
-        tokio::time::pause();
 
-        // Reconnect should reset the timer
+        tokio::time::pause();
+        tokio::time::advance(StdDuration::from_secs(10)).await;
+        tokio::time::resume();
+
         fixture.authenticate(Some(Duration::seconds(1)));
         client.reconnect().await.unwrap();
         assert!(!client.is_closed());
@@ -1681,7 +1793,6 @@ mod tests {
         fixture.start();
         client.start().await.unwrap();
 
-        tokio::time::resume();
         fixture.disconnect();
         let rec = client.next_record().await.unwrap();
         assert!(rec.is_none()); // closed, not timeout
@@ -1703,6 +1814,7 @@ mod tests {
             .timeout_conf(TimeoutConf {
                 connect: Some(Duration::seconds(1)),
                 auth: None,
+                metadata: None,
             })
             .build()
             .await;
@@ -1732,6 +1844,7 @@ mod tests {
             .timeout_conf(TimeoutConf {
                 connect: None,
                 auth: Some(Duration::seconds(1)),
+                metadata: None,
             })
             .build()
             .await;
@@ -1748,5 +1861,6 @@ mod tests {
         let timeout_conf = builder.timeout_conf;
         assert_eq!(timeout_conf.connect, Some(Duration::seconds(10)));
         assert_eq!(timeout_conf.auth, Some(Duration::seconds(30)));
+        assert_eq!(timeout_conf.metadata, Some(Duration::seconds(30)));
     }
 }
